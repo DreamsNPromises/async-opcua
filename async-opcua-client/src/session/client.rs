@@ -363,7 +363,10 @@ impl Client {
         };
         let channel = self.channel_from_endpoint_info(endpoint_info, self.config.channel_lifetime);
 
-        let mut evt_loop = channel.connect(&server).await?;
+        let mut evt_loop = channel.connect(&server).await.map_err(|e| {
+            error!("Could not connect to server to get endpoints: {e}");
+            e
+        })?;
 
         let send_fut = self.get_server_endpoints_inner(
             &endpoint,

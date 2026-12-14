@@ -124,7 +124,9 @@ async fn connect_any(addrs: &[SocketAddr], endpoint_url: &str) -> Result<TcpStre
         ),
         None => format!("Could not connect to {}, no addresses to try", endpoint_url),
     };
-    error!("{}", message);
+    // The session event loop reports the first failure and retries; avoid
+    // logging every refused connection twice.
+    debug!("{}", message);
     Err(Error::new(StatusCode::BadCommunicationError, message))
 }
 

@@ -313,17 +313,22 @@ impl<T: Connector + Send + Sync + 'static> SessionEventLoop<T> {
                                 ))
                             }
                             Err(e) => {
-                                warn!("Failed to connect to server: {e}");
                                 match backoff.next() {
-                                    Some(x) => Ok((
-                                        SessionPollResult::ReconnectFailed(e.status()),
-                                        SessionEventLoopState::Connecting(
-                                            connector,
-                                            backoff,
-                                            Instant::now() + x,
-                                        ),
-                                    )),
-                                    None => Err(e),
+                                    Some(delay) => {
+                                        warn!("Failed to connect to server: {e}; retrying in {delay:?}");
+                                        Ok((
+                                            SessionPollResult::ReconnectFailed(e.status()),
+                                            SessionEventLoopState::Connecting(
+                                                connector,
+                                                backoff,
+                                                Instant::now() + delay,
+                                            ),
+                                        ))
+                                    }
+                                    None => {
+                                        warn!("Failed to connect to server, no retries left: {e}");
+                                        Err(e)
+                                    }
                                 }
                             }
                         }

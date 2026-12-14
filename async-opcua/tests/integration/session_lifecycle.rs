@@ -3,7 +3,7 @@
 use std::{sync::atomic::Ordering, time::Duration};
 
 use opcua::{
-    client::IdentityToken,
+    client::{services::Publish, IdentityToken, UARequest},
     crypto::SecurityPolicy,
     types::{MessageSecurityMode, NodeId, StatusCode, UserTokenPolicy},
 };
@@ -24,6 +24,22 @@ async fn closed_port() -> u16 {
 /// With `session_retry_limit(0)` the event loop gives up after the first failed attempt and the
 /// task finishes. `wait_for_connection` used to keep waiting anyway, since nothing updated the
 /// session state anymore. It should say `false`.
+#[tokio::test]
+async fn discovery_connection_failure_returns_error() {
+    let _ = env_logger::try_init();
+    let test_id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let port = closed_port().await;
+    let client = default_client(test_id, false)
+        .session_retry_limit(0)
+        .client()
+        .unwrap();
+    let error = client
+        .get_server_endpoints_from_url(format!("opc.tcp://{}:{port}/", hostname()))
+        .await
+        .expect_err("endpoint discovery should fail on a closed port");
+    assert_eq!(error.status(), StatusCode::BadCommunicationError);
+}
+
 #[tokio::test]
 async fn wait_for_connection_returns_false_when_the_event_loop_has_ended() {
     let _ = env_logger::try_init();
@@ -88,6 +104,27 @@ async fn dead_event_loop_does_not_leave_the_session_looking_connected_or_hanging
     let _ = tokio::time::timeout(Duration::from_secs(5), session.disconnect())
         .await
         .expect("disconnect hung after the event loop was gone");
+}
+
+#[tokio::test]
+async fn publish_without_subscription_returns_its_status() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut tester = Tester::new_default_server(false).await;
+        let (session, driver) = tester.connect_default().await.unwrap();
+        let running = driver.spawn();
+        assert!(session.wait_for_connection().await);
+
+        let error = Publish::new(&session)
+            .send(session.channel())
+            .await
+            .expect_err("Publish without subscriptions should fail");
+        assert_eq!(error.status(), StatusCode::BadNoSubscription);
+
+        session.disconnect().await.unwrap();
+        assert_eq!(running.await.unwrap(), StatusCode::Good);
+    })
+    .await
+    .expect("Publish without subscriptions timed out");
 }
 
 #[tokio::test]

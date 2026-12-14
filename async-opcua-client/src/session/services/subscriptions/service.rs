@@ -560,8 +560,20 @@ impl UARequest for Publish {
             builder_debug!(self, "publish success");
             Ok(*response)
         } else {
-            builder_error!(self, "publish failed {:?}", response);
-            Err(process_unexpected_response(response))
+            match response {
+                ResponseMessage::ServiceFault(fault)
+                    if fault.response_header.service_result == StatusCode::BadNoSubscription =>
+                {
+                    // The subscription loop treats this as a recoverable state. Do not
+                    // log it as an error (or lose the status returned to the caller).
+                    builder_debug!(self, "Publish returned BadNoSubscription");
+                    Err(Error::new(
+                        StatusCode::BadNoSubscription,
+                        "Request returned ServiceFault",
+                    ))
+                }
+                other => Err(process_unexpected_response(other)),
+            }
         }
     }
 }
