@@ -52,6 +52,7 @@ struct ConnectedState<T: Transport + Send + Sync + 'static> {
     current_failed_keep_alive_count: u64,
     currently_closing: bool,
     disconnect_fut: BoxFuture<'static, Result<(), Error>>,
+    subscriptions_stopped: bool,
 }
 
 // The way this is passed around, the Connected state being larger is
@@ -155,7 +156,7 @@ impl<T: Connector + Send + Sync + 'static> SessionEventLoop<T> {
                 let close_request = *slf.close_rx.borrow_and_update();
 
                 match close_request {
-                    CloseRequest::GuardDropped => return Ok(None),
+                    CloseRequest::GuardDropped if !state.is_connected() => return Ok(None),
                     CloseRequest::Disconnect if !state.is_connected() => return Ok(None),
                     _ => (),
                 }
@@ -163,6 +164,29 @@ impl<T: Connector + Send + Sync + 'static> SessionEventLoop<T> {
                 let (res, state) = match state {
                     SessionEventLoopState::Connected(mut state) => {
                         tokio::select! {
+                            biased;
+                            request = slf.close_rx.wait_for(|request| *request != CloseRequest::None),
+                                if !state.subscriptions_stopped =>
+                            {
+                                if matches!(request.as_deref(), Ok(CloseRequest::Disconnect)) {
+                                    // Dropping the stream drops all in-flight Publish futures.
+                                    state.subscriptions = futures::stream::pending().boxed();
+                                    state.subscriptions_stopped = true;
+                                    slf.inner.publish_stopped_tx.send_replace(true);
+                                } else if !state.currently_closing {
+                                    state.currently_closing = true;
+                                    state.subscriptions = futures::stream::pending().boxed();
+                                    state.subscriptions_stopped = true;
+                                    let s = slf.inner.clone();
+                                    state.disconnect_fut = async move {
+                                        s.disconnect_inner(true, false).await
+                                    }.boxed();
+                                }
+                                Ok((
+                                    SessionPollResult::FinishedDisconnect,
+                                    SessionEventLoopState::Connected(state),
+                                ))
+                            }
                             r = state.channel.poll() => {
                                 if let TransportPollResult::Closed(code) = r {
                                     session_warn!(slf.inner, "Transport disconnected: {code}");
@@ -215,7 +239,7 @@ impl<T: Connector + Send + Sync + 'static> SessionEventLoop<T> {
                                     SessionEventLoopState::Connected(state),
                                 ))
                             }
-                            r = state.subscriptions.next() => {
+                            r = state.subscriptions.next(), if !state.subscriptions_stopped => {
                                 // Should never be null, fail out
                                 let Some(r) = r else {
                                     session_error!(slf.inner, "Subscription event loop ended unexpectedly");
@@ -244,19 +268,6 @@ impl<T: Connector + Send + Sync + 'static> SessionEventLoop<T> {
                                 Ok((
                                     SessionPollResult::FinishedDisconnect,
                                     SessionEventLoopState::Connected(state)
-                                ))
-                            }
-                            _ = slf.close_rx.wait_for(|request| *request == CloseRequest::GuardDropped),
-                                if !state.currently_closing =>
-                            {
-                                state.currently_closing = true;
-                                let s = slf.inner.clone();
-                                state.disconnect_fut = async move {
-                                    s.disconnect_inner(true, false).await
-                                }.boxed();
-                                Ok((
-                                    SessionPollResult::FinishedDisconnect,
-                                    SessionEventLoopState::Connected(state),
                                 ))
                             }
                         }
@@ -289,6 +300,7 @@ impl<T: Connector + Send + Sync + 'static> SessionEventLoop<T> {
 
                         match result {
                             Ok((channel, result)) => {
+                                slf.inner.publish_stopped_tx.send_replace(false);
                                 let _ = slf.inner.state_watch_tx.send(SessionState::Connected);
                                 Ok((
                                     SessionPollResult::Reconnected(result),
@@ -308,6 +320,7 @@ impl<T: Connector + Send + Sync + 'static> SessionEventLoop<T> {
                                         .boxed(),
                                         current_failed_keep_alive_count: 0,
                                         currently_closing: false,
+                                        subscriptions_stopped: false,
                                         disconnect_fut: futures::future::pending().boxed(),
                                     }),
                                 ))

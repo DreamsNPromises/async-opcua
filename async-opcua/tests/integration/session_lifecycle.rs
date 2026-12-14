@@ -91,6 +91,36 @@ async fn dead_event_loop_does_not_leave_the_session_looking_connected_or_hanging
 }
 
 #[tokio::test]
+async fn disconnect_with_outstanding_publishes_stops_the_driver() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut tester = Tester::new_default_server(false).await;
+        let (session, driver) = tester.connect_default().await.unwrap();
+        let running = driver.spawn();
+        assert!(session.wait_for_connection().await);
+
+        let (notifications, _receiver, _) = crate::utils::ChannelNotifications::new();
+        session
+            .create_subscription(
+                Duration::from_millis(100),
+                100,
+                20,
+                1000,
+                0,
+                true,
+                notifications,
+            )
+            .await
+            .unwrap();
+        // Allow the subscription loop to queue Publish requests on the server.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.disconnect().await.unwrap();
+        assert_eq!(running.await.unwrap(), StatusCode::Good);
+    })
+    .await
+    .expect("disconnect waited for outstanding Publish requests");
+}
+
+#[tokio::test]
 async fn disconnect_returns_close_session_error_and_stops_the_driver() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut tester = Tester::new_default_server(false).await;

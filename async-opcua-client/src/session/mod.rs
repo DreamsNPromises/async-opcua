@@ -214,6 +214,8 @@ pub struct Session {
     pub(super) session_nonce_length: usize,
     decoding_options: DecodingOptions,
     close_tx: tokio::sync::watch::Sender<CloseRequest>,
+    publish_stopped_tx: tokio::sync::watch::Sender<bool>,
+    publish_stopped_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Session {
@@ -234,6 +236,7 @@ impl Session {
             tokio::sync::watch::channel(SessionState::Disconnected);
         let (trigger_publish_tx, trigger_publish_rx) = tokio::sync::watch::channel(Instant::now());
         let (close_tx, close_rx) = tokio::sync::watch::channel(CloseRequest::None);
+        let (publish_stopped_tx, publish_stopped_rx) = tokio::sync::watch::channel(false);
 
         let session = Arc::new(Session {
             channel,
@@ -260,6 +263,8 @@ impl Session {
             session_nonce_length: config.session_nonce_length,
             decoding_options,
             close_tx,
+            publish_stopped_tx,
+            publish_stopped_rx,
         });
 
         (
@@ -389,6 +394,14 @@ impl Session {
                 return Ok(());
             }
 
+            // The driver must drop all Publish futures before CloseSession is sent.
+            let mut stopped = self.publish_stopped_rx.clone();
+            stopped.wait_for(|stopped| *stopped).await.map_err(|_| {
+                Error::new(
+                    StatusCode::BadConnectionClosed,
+                    "Session driver stopped during disconnect",
+                )
+            })?;
             self.close_connection(delete_subscriptions).await
         };
 
